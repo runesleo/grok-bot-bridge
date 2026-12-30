@@ -66,7 +66,18 @@ python3 grok_bridge.py harvest
 
 ```bash
 python3 grok_bridge.py status job-001
+python3 grok_bridge.py list
 ```
+
+`status` 输出最新一条记录，退出码为 0。查无单号（`NOT_FOUND`）或单号无效（`BAD_JOB_ID`）时退出码为 1。`list` 按单号首次出现的顺序输出 JSON 数组，每个单号只保留最新一条记录。
+
+发送前，桥接脚本会先把单号以 `PENDING` 状态写入磁盘。如果发送中断，同一单号不能重发，`harvest` 仍会查找回复。桥接脚本不会跟随 Webhook 重定向。HTTP 3xx、408 和 5xx 均按 `UNKNOWN` 处理，即使旧账本中记为 `FAILED`，也不会重发，仍可收取回复。`FAILED` 与 HTTP 2xx 同时出现表示账本损坏。其他 `FAILED` 记录（包括没有 HTTP 状态码的旧记录）允许重试。
+
+账本有多个硬链接时，脚本会拒绝使用。无法以写入方式打开 `sent.lock` 时，脚本仍可返回 `ALREADY_SENT`，或在没有待收回复时结束收取。其他情况会报 `LEDGER_UNREADABLE`。
+
+账本损坏（`LEDGER_DAMAGED`，`damaged_lines` 从第 1 行开始计数）或无法读取（`LEDGER_UNREADABLE`）时，两个命令的退出码均为 2。`last` 或 `jobs` 中的可读记录可能不完整。此时发送命令不会发出请求，`harvest` 也不会保存结果。请手动检查并修复 `~/.grok-bridge/sent.jsonl`（或 `$GROK_BRIDGE_HOME/sent.jsonl`）。重试前先核对 Bot 的聊天记录，尤其是遇到 `LEDGER_WRITE_FAILED` 时，请求可能已发出。
+
+MCP 对无效 JSON 返回 `-32700`，对非对象请求返回 `-32600`。遇到账本错误或参数不是对象（`BAD_ARGUMENTS`）时，`send_task` 将 `isError` 设为 `true`。
 
 在 Claude Code 里把这个仓库装成插件。清单在仓库根的 `.claude-plugin/plugin.json`。目录里的展示名是 Grok Bot Task Inbox。
 
