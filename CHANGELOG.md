@@ -11,7 +11,19 @@ Running `grok_bridge.py` by itself still uses `~/.grok-bridge/bots.env`.
 
 ## [Unreleased]
 
+### Fixed
+- Block sends and harvests on damaged or unreadable ledgers. Separate complete rows missing a final newline and serialize writers across ledger aliases.
+- Flush and sync a `PENDING` reservation before posting. Unresolved reservations block retries and remain eligible for reply collection. Sync the ledger directory on creation where supported.
+- Disable webhook redirects. Treat HTTP 3xx, 408 and 5xx as `UNKNOWN` even on legacy `FAILED` rows. Flag `FAILED` with HTTP 2xx as ledger damage.
+- Reject hard-linked ledgers and require the shared `sent.lock` for all posts and reply writes.
+- Reject duplicate JSON keys, invalid job IDs, unknown statuses, non-finite numbers and unpaired surrogates in ledger rows.
+- Return MCP errors for malformed JSON, non-object requests and invalid tool arguments.
+
+### Changed
+- `status` returns structured errors and distinct exit codes for missing or invalid IDs (1) and ledger problems (2).
+
 ### Added
+- `list` shows the latest row per job in first-seen order.
 - Claude Code plugin at the repo root: `/send-to-grok-bot` and `/grok-bot-results`.
 - `setup`: create `~/.grok-bridge/bots.env` (mode 600) when missing, and print `READY` or `NEED_WEBHOOK` without the webhook URL or key.
 - Receiver drafts in `templates/grok-bot/` (English and Chinese).

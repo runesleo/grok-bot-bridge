@@ -16,7 +16,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/grok_bridge.py" harvest
 ```
 
 - Exit 0 prints `{"collected": ["..."]}`. Those ids were saved as `results/<job_id>.md` and marked `REPLIED`.
-- Exit 2 means the Grok Bot macOS app's local chat copies are not on this computer. Say that. Do not invent a reply.
+- On exit 2, check stderr. If the JSON status is `LEDGER_DAMAGED`, `LEDGER_UNREADABLE` or `LEDGER_WRITE_FAILED`, report the ledger error and ask the user to check the ledger. If stderr says the Grok Bot macOS app's local chat copies are missing, report that. Do not invent a reply.
 - A message that is only `BRIDGE_DUP <job_id>` is a duplicate. It is not a result. Leave it out of the collected list.
 
 For each collected id, read `results/<job_id>.md` under the bridge home (`$GROK_BRIDGE_HOME/results`, or `~/.grok-bridge/results` when that variable is unset). Show that text to the user as the bot's answer.

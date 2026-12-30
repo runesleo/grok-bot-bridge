@@ -9,6 +9,7 @@
   harvest  Read the Grok Bot desktop app's local chat copies (macOS) for replies that start
            with `BRIDGE_RESULT <job_id>`, save each to results/<job_id>.md, mark it REPLIED.
   status   Show the latest ledger row for a job.
+  list     Show the latest row for every job in first-seen order.
   mcp      Stdio MCP for the Claude Code plugin. Uses BRIDGE_PLUGIN_URL and BRIDGE_PLUGIN_KEY
            from the environment. Does not read the config file.
 
@@ -21,7 +22,20 @@ Standard library only. Python 3.9+.
 from __future__ import annotations
 
 import argparse, base64, glob, json, os, re, sys, time, urllib.request
+import errno
+import stat
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 HOME = Path(os.environ.get("GROK_BRIDGE_HOME") or Path.home() / ".grok-bridge")
 ENV, LEDGER, RESULTS = HOME / "bots.env", HOME / "sent.jsonl", HOME / "results"
@@ -95,28 +109,225 @@ def ensure_local_config(home: Path | None = None) -> dict:
     return {"status": "READY" if names else "NEED_WEBHOOK", "created": created, "bots": names}
 
 
-def rows(ledger=LEDGER) -> list[dict]:
-    if not ledger.exists():
-        return []
-    out = []
-    for line in ledger.read_text(encoding="utf-8").splitlines():
+def _invalid_constant(value):
+    raise ValueError("invalid JSON constant")
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _ambiguous_http(code):
+    return isinstance(code, int) and (300 <= code < 400 or code == 408 or 500 <= code < 600)
+
+
+def _ledger_row(line):
+    row = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant,
+                     object_pairs_hook=_unique_object)
+    if (not isinstance(row, dict) or not isinstance(row.get("job_id"), str)
+            or not JOB_ID_RE.fullmatch(row["job_id"])
+            or row.get("status") not in ("SENT", "UNKNOWN", "REPLIED", "PENDING", "FAILED")):
+        raise ValueError("invalid ledger row")
+    code = row.get("http")
+    if row["status"] == "FAILED" and isinstance(code, int) and 200 <= code < 300:
+        raise ValueError("successful HTTP status on failed job")
+    # Check nested values and keys for overflowing floats and unpaired surrogates.
+    json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return row
+
+
+def _sync_directory(path):
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
-            out.append(json.loads(line))
-        except ValueError:
-            pass
-    return out
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENOSYS):
+            raise
 
 
-def _append(ledger, row) -> None:
-    ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+class Ledger:
+    """A snapshot of readable rows and any problems with the file."""
+
+    def __init__(self, path):
+        self.path = path
+        self.rows = []
+        self.blocked = set()
+        self.replied = set()
+        self.damaged_lines = []
+        self.needs_dir_sync = False
+        self.unterminated = False
+        self.error = None
+        try:
+            self._read()
+        except OSError:
+            self.error = {"status": "LEDGER_UNREADABLE"}
+
+    def _read(self):
+        try:
+            info = self.path.stat()
+        except FileNotFoundError:
+            if self.path.is_symlink():
+                raise
+            self.needs_dir_sync = True
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            self.error = {"status": "LEDGER_UNREADABLE"}
+            return
+        pending = set()
+        with self.path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                self.unterminated = not line.endswith(b"\n")
+                if not line.strip() and not self.unterminated:
+                    continue
+                try:
+                    row = _ledger_row(line)
+                except (ValueError, RecursionError):
+                    self.damaged_lines.append(number)
+                    continue
+                self.rows.append(row)
+                job, status = row["job_id"], row["status"]
+                if status == "PENDING":
+                    pending.add(job)
+                else:
+                    pending.discard(job)
+                    if status != "FAILED" or _ambiguous_http(row.get("http")):
+                        self.blocked.add(job)
+                    if status == "REPLIED":
+                        self.replied.add(job)
+        self.blocked.update(pending)
+        if self.damaged_lines:
+            self.error = {"status": "LEDGER_DAMAGED", "damaged_lines": self.damaged_lines,
+                          "unterminated": self.unterminated}
+
+    @contextmanager
+    def writer(self):
+        # Open before posting or saving a result so access failures stop the operation.
+        try:
+            stream = self.path.open("a", encoding="utf-8")
+        except OSError:
+            raise LedgerError({"status": "LEDGER_UNREADABLE"}) from None
+        try:
+            yield stream
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                raise LedgerError({"status": "LEDGER_WRITE_FAILED"}) from None
+
+    def append(self, stream, row):
+        prefix = "\n" if self.unterminated else ""
+        try:
+            stream.write(prefix + json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            if self.needs_dir_sync:
+                _sync_directory(self.path.parent)
+                self.needs_dir_sync = False
+        except (OSError, ValueError):
+            raise LedgerError({"status": "LEDGER_WRITE_FAILED"}) from None
+        self.unterminated = False
+
+
+def rows(ledger=LEDGER) -> list[dict]:
+    return Ledger(ledger).rows
+
+
+class LedgerError(Exception):
+    def __init__(self, details):
+        self.details = details
+        super().__init__(details["status"])
+
+
+def _open_lock(path):
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    lock = path.parent / "sent.lock"
+    try:
+        mode = lock.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            raise OSError("invalid lock")
+    try:
+        return os.open(lock, os.O_RDWR | os.O_CREAT | flags, 0o600)
+    except OSError:
+        return None
+
+
+@contextmanager
+def _locked_ledger(path, job_id=None):
+    fd = None
+    try:
+        try:
+            if path.is_symlink() and not path.exists():
+                raise OSError("broken ledger link")
+            path = Path(os.path.realpath(path))
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = _open_lock(path)
+            if fd is not None:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("invalid lock")
+                elif fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                elif msvcrt is not None:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    raise OSError("no locking support")
+        except OSError:
+            raise LedgerError({"status": "LEDGER_UNREADABLE"}) from None
+        ledger = Ledger(path)
+        if ledger.error:
+            raise LedgerError(ledger.error)
+        if fd is None:
+            # Without sent.lock only a read-only no-op is safe.
+            if job_id is None:
+                needs_lock = bool(ledger.blocked - ledger.replied)
+            else:
+                needs_lock = job_id not in ledger.blocked
+            if needs_lock:
+                raise LedgerError({"status": "LEDGER_UNREADABLE"})
+        yield ledger
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def ledger_status(job_id=None):
+    if job_id is not None and not JOB_ID_RE.fullmatch(job_id):
+        return {"job_id": job_id, "status": "BAD_JOB_ID"}, 1
+    ledger = Ledger(LEDGER)
+    latest = {row["job_id"]: row for row in ledger.rows}
+    error = ledger.error
+    if job_id is None:
+        jobs = list(latest.values())
+        return (dict(error, jobs=jobs), 2) if error else (jobs, 0)
+    if error:
+        if job_id in latest:
+            error["last"] = latest[job_id]
+        return dict(error, job_id=job_id), 2
+    if job_id in latest:
+        return latest[job_id], 0
+    return {"job_id": job_id, "status": "NOT_FOUND"}, 1
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def post(url, key, body, timeout=30) -> int:
     req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
                                  headers={"Authorization": f"Bearer {key}", "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(req, timeout=timeout) as r:
         return r.status
 
 
@@ -125,10 +336,17 @@ def send(bot, job_id, task, *, ledger=None, env=None, poster=None) -> dict:
         ledger = LEDGER
     if poster is None:
         poster = post
-    if not JOB_ID_RE.match(job_id):
+    if not JOB_ID_RE.fullmatch(job_id):
         return {"job_id": job_id, "status": "BAD_JOB_ID"}
-    # UNKNOWN counts as sent: the Bot may have it already. Only a refused send may go again.
-    if any(r.get("job_id") == job_id and r.get("status") in ("SENT", "UNKNOWN") for r in rows(ledger)):
+    try:
+        with _locked_ledger(ledger, job_id) as snapshot:
+            return _send_locked(snapshot, bot, job_id, task, env, poster)
+    except LedgerError as exc:
+        return dict(exc.details, job_id=job_id)
+
+
+def _send_locked(snapshot, bot, job_id, task, env, poster):
+    if job_id in snapshot.blocked:
         return {"job_id": job_id, "status": "ALREADY_SENT"}
     env = env if env is not None else load_env()
     url, key = env.get(f"BRIDGE_URL_{bot.upper()}"), env.get(f"BRIDGE_KEY_{bot.upper()}")
@@ -136,14 +354,19 @@ def send(bot, job_id, task, *, ledger=None, env=None, poster=None) -> dict:
         return {"job_id": job_id, "status": "NO_WEBHOOK"}
     if not url.startswith("https://"):
         return {"job_id": job_id, "status": "NOT_HTTPS"}  # never send the key in clear text
-    try:
-        code = poster(url, key, {"job_id": job_id, "task": task})
-    except Exception as e:  # noqa: BLE001 - outcome unknown: record it, never resend blindly
-        code = getattr(e, "code", None)
-        st = "UNKNOWN" if code is None else "FAILED"
-    else:
-        st = "SENT" if 200 <= code < 300 else "FAILED"
-    _append(ledger, {"ts": int(time.time()), "job_id": job_id, "bot": bot, "http": code, "status": st})
+    with snapshot.writer() as stream:
+        snapshot.append(stream, {"ts": int(time.time()), "job_id": job_id, "bot": bot, "status": "PENDING"})
+        try:
+            code = poster(url, key, {"job_id": job_id, "task": task})
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+        if not isinstance(code, int):
+            code = None
+        if code is None or _ambiguous_http(code):
+            st = "UNKNOWN"
+        else:
+            st = "SENT" if 200 <= code < 300 else "FAILED"
+        snapshot.append(stream, {"ts": int(time.time()), "job_id": job_id, "bot": bot, "http": code, "status": st})
     return {"job_id": job_id, "status": st, "http": code}
 
 
@@ -191,22 +414,25 @@ def local_replies(store=APP_STORE) -> list[dict]:
 
 
 def harvest(*, ledger=LEDGER, results=RESULTS, reader=local_replies) -> list[str]:
-    rs = rows(ledger)
-    waiting = {r["job_id"] for r in rs if r.get("status") in ("SENT", "UNKNOWN")}
-    waiting -= {r["job_id"] for r in rs if r.get("status") == "REPLIED"}
-    waiting = {j for j in waiting if JOB_ID_RE.match(j)}
+    with _locked_ledger(ledger) as snapshot:
+        return _harvest_locked(snapshot, results, reader)
+
+
+def _harvest_locked(snapshot, results, reader):
+    waiting = snapshot.blocked - snapshot.replied
     got = []
     for msg in (reader() if waiting else []):
         text = msg["content"].strip()
         m = RESULT_RE.match(text.splitlines()[0].strip())
-        if not m or m.group(1) not in waiting:
+        if not m or not JOB_ID_RE.fullmatch(m.group(1)) or m.group(1) not in waiting:
             continue
         job_id = m.group(1)
         waiting.discard(job_id)
-        results.mkdir(parents=True, exist_ok=True)
-        out = results / f"{job_id}.md"
-        out.write_text(text + "\n", encoding="utf-8")
-        _append(ledger, {"ts": int(time.time()), "job_id": job_id, "status": "REPLIED", "result": f"{job_id}.md"})
+        with snapshot.writer() as stream:
+            results.mkdir(parents=True, exist_ok=True)
+            out = results / f"{job_id}.md"
+            out.write_text(text + "\n", encoding="utf-8")
+            snapshot.append(stream, {"ts": int(time.time()), "job_id": job_id, "status": "REPLIED", "result": f"{job_id}.md"})
         got.append(job_id)
     return got
 
@@ -245,7 +471,7 @@ _SEND_TOOL = {
 
 def mcp_send_task(arguments) -> tuple[str, bool]:
     if not isinstance(arguments, dict):
-        arguments = {}
+        return json.dumps({"status": "BAD_ARGUMENTS"}), True
     job_id, task = arguments.get("job_id"), arguments.get("task")
     if not isinstance(job_id, str) or not isinstance(task, str):
         return json.dumps({"status": "BAD_JOB_ID"}, ensure_ascii=False), True
@@ -255,13 +481,14 @@ def mcp_send_task(arguments) -> tuple[str, bool]:
         job_id,
         task,
     )
-    failed = result.get("status") in {"NO_WEBHOOK", "NOT_HTTPS", "BAD_JOB_ID", "FAILED"}
+    failed = result.get("status") in {"NO_WEBHOOK", "NOT_HTTPS", "BAD_JOB_ID", "FAILED",
+                                       "LEDGER_DAMAGED", "LEDGER_UNREADABLE", "LEDGER_WRITE_FAILED"}
     return json.dumps(result, ensure_ascii=False), failed
 
 
 def mcp_handle(msg: dict) -> dict | None:
     if not isinstance(msg, dict):
-        return None
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
     method, mid = msg.get("method"), msg.get("id")
     if isinstance(method, str) and method.startswith("notifications/"):
         return None
@@ -284,7 +511,7 @@ def mcp_handle(msg: dict) -> dict | None:
             return {"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [{"type": "text", "text": "unknown tool"}], "isError": True,
             }}
-        text, failed = mcp_send_task(params.get("arguments") or {})
+        text, failed = mcp_send_task(params.get("arguments", {}))
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "content": [{"type": "text", "text": text}], "isError": failed,
         }}
@@ -295,20 +522,18 @@ def mcp_handle(msg: dict) -> dict | None:
 
 def mcp_serve() -> int:
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
         try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        try:
-            reply = mcp_handle(msg)
-        except Exception:  # noqa: BLE001 - never print the URL, the key, or the traceback
-            reply = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
-                     "error": {"code": -32603, "message": "internal error"}}
+            msg = json.loads(line, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+        else:
+            try:
+                reply = mcp_handle(msg)
+            except Exception:  # Never echo potentially sensitive input.
+                reply = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
+                         "error": {"code": -32603, "message": "internal error"}}
         if reply is not None:
-            sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()
     return 0
 
@@ -325,6 +550,7 @@ def main() -> int:
     s.add_argument("task", nargs="?", help="task text; omit to read stdin")
     sub.add_parser("harvest")
     sub.add_parser("mcp", help="stdio MCP for the Claude Code plugin; does not read the config file")
+    sub.add_parser("list", help="latest ledger row for each job")
     st = sub.add_parser("status")
     st.add_argument("job_id")
     a = ap.parse_args()
@@ -343,14 +569,20 @@ def main() -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res["status"] in ("SENT", "ALREADY_SENT") else 1
     if a.cmd == "harvest":
-        if not APP_STORE.is_dir():
-            print("Grok Bot macOS app chat copies were not found; harvest needs that app on this Mac", file=sys.stderr)
+        try:
+            with _locked_ledger(LEDGER) as snapshot:
+                if not APP_STORE.is_dir():
+                    print("Grok Bot macOS app chat copies were not found; harvest needs that app on this Mac", file=sys.stderr)
+                    return 2
+                collected = _harvest_locked(snapshot, RESULTS, local_replies)
+        except LedgerError as exc:
+            print(json.dumps(exc.details), file=sys.stderr)
             return 2
-        print(json.dumps({"collected": harvest()}, ensure_ascii=False))
+        print(json.dumps({"collected": collected}, ensure_ascii=False))
         return 0
-    hits = [r for r in rows() if r.get("job_id") == a.job_id]
-    print(json.dumps(hits[-1] if hits else None, ensure_ascii=False))
-    return 0
+    payload, code = ledger_status(a.job_id if a.cmd == "status" else None)
+    print(json.dumps(payload, ensure_ascii=False))
+    return code
 
 
 if __name__ == "__main__":

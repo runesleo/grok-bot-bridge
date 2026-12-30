@@ -66,7 +66,18 @@ python3 grok_bridge.py harvest
 
 ```bash
 python3 grok_bridge.py status job-001
+python3 grok_bridge.py list
 ```
+
+`status` prints the latest row and exits 0. It exits 1 for `NOT_FOUND` or `BAD_JOB_ID`. `list` prints a JSON array with the latest row for each job in first-seen order.
+
+Before posting, the bridge saves a `PENDING` reservation to disk. If the send is interrupted, that ID stays blocked and `harvest` still looks for a reply. The bridge never follows webhook redirects. HTTP 3xx, 408 and 5xx count as `UNKNOWN`, even if an older ledger shows `FAILED`. These jobs remain blocked and eligible for harvest. A `FAILED` row with HTTP 2xx signals ledger damage. Other failures, including legacy `FAILED` rows without an HTTP code, clear the reservation for retry.
+
+Hard-linked ledgers are rejected. If the bridge cannot open `sent.lock` for writing, it can still report `ALREADY_SENT` or finish an empty harvest. Otherwise it stops with `LEDGER_UNREADABLE`.
+
+Both commands exit 2 for `LEDGER_DAMAGED` (invalid rows, numbered from 1 in `damaged_lines`) or `LEDGER_UNREADABLE`. Any readable history in `last` or `jobs` may be incomplete. Sends stop before posting and `harvest` stops before saving results. Inspect and repair `~/.grok-bridge/sent.jsonl` (or `$GROK_BRIDGE_HOME/sent.jsonl`) manually. Check the Bot’s history before retrying, especially after `LEDGER_WRITE_FAILED`, which can occur after a post.
+
+MCP returns JSON-RPC errors for malformed JSON (`-32700`) and non-object requests (`-32600`). `send_task` sets `isError` for ledger errors and non-object arguments (`BAD_ARGUMENTS`).
 
 In Claude Code, install this repository as a plugin. The manifest is `.claude-plugin/plugin.json` at the repo root. The listing name is Grok Bot Task Inbox.
 

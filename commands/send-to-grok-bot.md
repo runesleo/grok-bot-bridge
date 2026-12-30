@@ -16,8 +16,10 @@ Call the bundled MCP tool `send_task` (server `grok-bot-bridge` in this plugin) 
 Read the tool's JSON `status`:
 
 - `SENT`: it went out once. Tell the user they can run `/grok-bot-results` later. Do not send this job id again.
-- `ALREADY_SENT`: the ledger already has `SENT` or `UNKNOWN` for this job id, so this run did not send it. Say that. Do not retry.
-- `UNKNOWN`: the request may have arrived. It is recorded. Do not retry.
+- `ALREADY_SENT`: the ledger already has `SENT`, `UNKNOWN`, `REPLIED` or an unresolved `PENDING` for this job id, so this run did not send it. Say that. Do not retry.
+- `UNKNOWN`: the request may have arrived, including on HTTP 408 or 5xx. Do not retry.
+- If you see `LEDGER_DAMAGED` or `LEDGER_UNREADABLE`, report that the send stopped before posting. Ask the user to check the ledger.
+- If you see `LEDGER_WRITE_FAILED`, the request may have arrived. Do not retry. Ask the user to check the Bot's history and the ledger.
 - `FAILED`: the webhook refused the call. A later send of this id is allowed. You may show the `http` number. Do not show a URL.
 - `NO_WEBHOOK`: the plugin options are missing. Tell the user to set Webhook URL and Webhook key in this plugin's options. Do not create a file for them.
 - `NOT_HTTPS`: refused, so the key stays off a clear-text URL. Tell the user to set an `https://` webhook URL in the plugin options.
